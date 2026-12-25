@@ -1,0 +1,88 @@
+# `icexiv/.github`
+
+IceXIV 组织级共享 GitHub Actions Reusable Workflows 与发布校验工具。
+
+> **远端仓库对应**：本仓推送至 `https://github.com/icexiv/.github`（默认分支 `main`）。
+
+## 1:1 对称发布路径契约
+
+IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采用与 GitHub Release **1:1 对称** 的不可变版本路径，不再使用 `shadow` 或内容寻址 CAS：
+
+| 层级 | URL 契约 | 缓存与用途 |
+| --- | --- | --- |
+| **GitHub Release（国际/回退）** | `https://github.com/icexiv/<repo>/releases/download/<tag>/<filename>` | 源头发布资产与国际直连回退 |
+| **国内 CDN（主源，火山引擎 TOS `icexiv` 桶）** | `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` | `Cache-Control: public, max-age=31536000, immutable` |
+| **动态清单（腾讯云 Caddy）** | `https://icexiv.top/downloads/<manifest_name>.json` | `Cache-Control: no-cache`，SSH 强制命令原子替换 |
+
+## 组织级 GitHub Secrets
+
+在 `github.com/organizations/icexiv/settings/secrets/actions` 一次配置，业务仓通过 `secrets: inherit` 复用：
+
+| Secret | 必填 | 用途 |
+| --- | :---: | --- |
+| `TOS_ACCESS_KEY` | 是 | 火山引擎 TOS Access Key（桶 `icexiv`，仅授权 `releases/*` 写入） |
+| `TOS_SECRET_KEY` | 是 | 火山引擎 TOS Secret Key |
+| `DEPLOY_SSH_KEY` | 发布清单时必填 | 登录 `deploy@82.156.196.54` 的 Ed25519 私钥（受限 `publish-manifest`） |
+| `DEPLOY_KNOWN_HOSTS` | 发布清单时必填 | `82.156.196.54` SSH 主机公钥指纹 |
+
+## Reusable Workflow：`.github/workflows/mirror-release.yml`
+
+### 输入参数
+
+| Input | 默认值 | 说明 |
+| --- | --- | --- |
+| `repo` | 调用仓库名 | `icexiv/<repo>` 仓库名 |
+| `tag` | *(必填)* | GitHub Release tag（如 `v0.1.0`、`dev-build`、`models-v1.0.0`） |
+| `manifest-artifact` | `""` | 可选；携带业务仓生成的清单 JSON 的 Actions artifact 名称 |
+| `manifest-file` | `manifest.json` | artifact 内的清单文件名 |
+| `manifest-name` | 同 `repo` | 发布至 `https://icexiv.top/downloads/<manifest-name>.json` 的清单名 |
+| `merge-channel` | `""` | 可选（`stable` \| `dev`）；先抓取线上现有清单并仅更新目标通道，保留另一通道 |
+| `tos-bucket` | `icexiv` | 火山引擎 TOS 桶名 |
+| `tos-endpoint` | `https://tos-cn-beijing.volces.com` | 火山引擎 TOS S3 兼容 Endpoint |
+| `cdn-base-url` | `https://cdn.icexiv.top` | 公网 CDN 基址 |
+
+### 执行流程
+
+1. 通过 `gh release download "$TAG" --repo "icexiv/$REPO"` 拉取 GitHub Release 全部资产至 `./release-assets`；
+2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` 1:1 路径一致性；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；
+3. 使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/`（附 `Cache-Control: public, max-age=31536000, immutable`）；
+4. 若传入 `manifest-artifact`，经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`。
+
+## 业务仓调用示例
+
+### 1. 桌面应用双通道（`icexiv-craft-helper`、`eorzea`、`icexiv-app`）
+
+```yaml
+  mirror:
+    needs: [plan, release]
+    if: needs.plan.outputs.publish == 'true'
+    uses: icexiv/.github/.github/workflows/mirror-release.yml@main
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      manifest-artifact: release-manifest
+      manifest-file: manifest.json
+      manifest-name: icexiv-craft-helper
+      merge-channel: ${{ needs.plan.outputs.channel }}
+    secrets: inherit
+```
+
+### 2. RL 模型目录（`icexiv-craft-rl`）
+
+```yaml
+  mirror:
+    needs: [plan, release]
+    uses: icexiv/.github/.github/workflows/mirror-release.yml@main
+    with:
+      repo: icexiv-craft-rl
+      tag: ${{ needs.plan.outputs.tag }}
+      manifest-artifact: release-manifest
+      manifest-file: manifest.json
+      manifest-name: icexiv-craft-rl
+    secrets: inherit
+```
+
+## 本地验证
+
+```bash
+python3 -m unittest discover -s scripts/tests -v
+```

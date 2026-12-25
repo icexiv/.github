@@ -1,0 +1,178 @@
+name: Mirror Release to TOS CDN & Publish Manifest
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        description: "Repository name under icexiv (defaults to calling repository name)"
+        type: string
+        required: false
+        default: ""
+      tag:
+        description: "GitHub Release tag to mirror (e.g. v0.1.0, dev-build, models-v1.0.0)"
+        type: string
+        required: true
+      manifest-artifact:
+        description: "Optional workflow artifact name carrying the generated manifest JSON"
+        type: string
+        required: false
+        default: ""
+      manifest-file:
+        description: "Filename inside manifest-artifact"
+        type: string
+        required: false
+        default: "manifest.json"
+      manifest-name:
+        description: "Published manifest basename under https://icexiv.top/downloads/<name>.json (defaults to repo)"
+        type: string
+        required: false
+        default: ""
+      merge-channel:
+        description: "Optional app channel to merge into existing live manifest (stable | dev)"
+        type: string
+        required: false
+        default: ""
+      tos-bucket:
+        description: "Volcengine TOS bucket name"
+        type: string
+        required: false
+        default: "icexiv"
+      tos-endpoint:
+        description: "Volcengine TOS S3-compatible endpoint URL"
+        type: string
+        required: false
+        default: "https://tos-cn-beijing.volces.com"
+      cdn-base-url:
+        description: "Public CDN base URL"
+        type: string
+        required: false
+        default: "https://cdn.icexiv.top"
+      manifest-base-url:
+        description: "Public live manifest directory URL (used when merge-channel is set)"
+        type: string
+        required: false
+        default: "https://icexiv.top/downloads"
+      deploy-host:
+        description: "SSH deploy target for atomic publish-manifest"
+        type: string
+        required: false
+        default: "deploy@82.156.196.54"
+    secrets:
+      TOS_ACCESS_KEY:
+        required: true
+      TOS_SECRET_KEY:
+        required: true
+      DEPLOY_SSH_KEY:
+        required: false
+      DEPLOY_KNOWN_HOSTS:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    name: Mirror ${{ inputs.repo || github.event.repository.name }}@${{ inputs.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: mirror-release-${{ inputs.repo || github.event.repository.name }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_REPO: ${{ inputs.repo || github.event.repository.name }}
+      TARGET_TAG: ${{ inputs.tag }}
+      MANIFEST_ARTIFACT: ${{ inputs.manifest-artifact }}
+      MANIFEST_FILE: ${{ inputs.manifest-file }}
+      MANIFEST_NAME: ${{ inputs.manifest-name || inputs.repo || github.event.repository.name }}
+      MERGE_CHANNEL: ${{ inputs.merge-channel }}
+      TOS_BUCKET: ${{ inputs.tos-bucket }}
+      TOS_ENDPOINT: ${{ inputs.tos-endpoint }}
+      CDN_BASE_URL: ${{ inputs.cdn-base-url }}
+      MANIFEST_BASE_URL: ${{ inputs.manifest-base-url }}
+      DEPLOY_HOST: ${{ inputs.deploy-host }}
+    steps:
+      - name: Checkout icexiv/.github tooling
+        uses: actions/checkout@v4
+        with:
+          repository: icexiv/.github
+          ref: main
+          path: .icexiv-github
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download GitHub Release assets
+        run: |
+          mkdir -p ./release-assets
+          gh release download "$TARGET_TAG" \
+            --repo "icexiv/$TARGET_REPO" \
+            --dir ./release-assets \
+            --clobber
+          ls -lh ./release-assets
+
+      - name: Download manifest artifact
+        if: inputs.manifest-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.manifest-artifact }}
+          path: ./manifest-stage
+
+      - name: Verify 1:1 paths, SHA-256, size, and merge channel manifest
+        if: inputs.manifest-artifact != ''
+        run: |
+          mkdir -p ./verified-manifest
+          args=(
+            --repo "$TARGET_REPO"
+            --tag "$TARGET_TAG"
+            --assets-dir ./release-assets
+            --manifest "./manifest-stage/$MANIFEST_FILE"
+            --cdn-base-url "$CDN_BASE_URL"
+            --output "./verified-manifest/${MANIFEST_NAME}.json"
+          )
+          if [ -n "$MERGE_CHANNEL" ]; then
+            args+=(
+              --merge-channel "$MERGE_CHANNEL"
+              --live-manifest-url "${MANIFEST_BASE_URL%/}/${MANIFEST_NAME}.json"
+            )
+          fi
+          python3 .icexiv-github/scripts/mirror_release.py "${args[@]}"
+
+      - name: Mirror release assets to Volcengine TOS (S3-compatible)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOS_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOS_SECRET_KEY }}
+          AWS_DEFAULT_REGION: cn-beijing
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          aws s3 cp ./release-assets/ "s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/" \
+            --recursive \
+            --endpoint-url "$TOS_ENDPOINT" \
+            --cache-control "public, max-age=31536000, immutable"
+
+      - name: Configure SSH for icexiv.top manifest deployment
+        if: inputs.manifest-artifact != ''
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          test -n "$DEPLOY_SSH_KEY"
+          test -n "$DEPLOY_KNOWN_HOSTS"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Atomically publish manifest to icexiv.top/downloads
+        if: inputs.manifest-artifact != ''
+        run: |
+          tmp_name="${MANIFEST_NAME}.json.${GITHUB_RUN_ID}.tmp"
+          rsync -t --chmod=F644 "./verified-manifest/${MANIFEST_NAME}.json" "${DEPLOY_HOST}:${tmp_name}"
+          # shellcheck disable=SC2029
+          ssh "$DEPLOY_HOST" "publish-manifest ${tmp_name}"
