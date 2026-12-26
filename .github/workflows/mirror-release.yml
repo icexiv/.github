@@ -151,6 +151,7 @@ jobs:
         run: |
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
+          aws configure set default.s3.addressing_style virtual
           aws s3 cp ./release-assets/ "s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/" \
             --recursive \
             --endpoint-url "$TOS_ENDPOINT" \

@@ -45,7 +45,7 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采�
 
 1. 通过 `gh release download "$TAG" --repo "icexiv/$REPO"` 拉取 GitHub Release 全部资产至 `./release-assets`；
 2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` 1:1 路径一致性；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；
-3. 使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/`（附 `Cache-Control: public, max-age=31536000, immutable`）；
+3. 配置 `aws configure set default.s3.addressing_style virtual`（火山引擎 TOS S3 接口强制 Virtual-Hosted Style），并使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/`（附 `Cache-Control: public, max-age=31536000, immutable`）；
 4. 若传入 `manifest-artifact`，经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`。
 
 ## 业务仓调用示例
