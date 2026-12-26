@@ -41,7 +41,7 @@ on:
         description: "Volcengine TOS S3-compatible endpoint URL"
         type: string
         required: false
-        default: "https://tos-cn-beijing.volces.com"
+        default: "https://tos-s3-cn-beijing.volces.com"
       cdn-base-url:
         description: "Public CDN base URL"
         type: string

@@ -38,7 +38,7 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采�
 | `manifest-name` | 同 `repo` | 发布至 `https://icexiv.top/downloads/<manifest-name>.json` 的清单名 |
 | `merge-channel` | `""` | 可选（`stable` \| `dev`）；先抓取线上现有清单并仅更新目标通道，保留另一通道 |
 | `tos-bucket` | `icexiv` | 火山引擎 TOS 桶名 |
-| `tos-endpoint` | `https://tos-cn-beijing.volces.com` | 火山引擎 TOS S3 兼容 Endpoint |
+| `tos-endpoint` | `https://tos-s3-cn-beijing.volces.com` | 火山引擎 TOS S3 兼容 Endpoint |
 | `cdn-base-url` | `https://cdn.icexiv.top` | 公网 CDN 基址 |
 
 ### 执行流程
