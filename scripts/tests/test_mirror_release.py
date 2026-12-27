@@ -417,6 +417,22 @@ class MirrorReleaseTests(unittest.TestCase):
             self.assertEqual(saved["channels"]["stable"]["version"], "0.1.0")
             self.assertIsNone(saved["channels"]["dev"])
 
+    def test_mirror_workflow_uses_short_cache_control_for_dev_build(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parents[2]
+            / ".github"
+            / "workflows"
+            / "mirror-release.yml"
+        )
+        workflow = workflow_path.read_text(encoding="utf-8")
+        self.assertIn('cache_control="public, max-age=31536000, immutable"', workflow)
+        self.assertIn(
+            'if [ "$TARGET_TAG" = "dev-build" ] || [ "$MERGE_CHANNEL" = "dev" ]; then',
+            workflow,
+        )
+        self.assertIn('cache_control="public, max-age=60, must-revalidate"', workflow)
+        self.assertIn('--cache-control "$cache_control"', workflow)
+
 
 if __name__ == "__main__":
     unittest.main()
