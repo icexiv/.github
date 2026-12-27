@@ -120,7 +120,8 @@ jobs:
           name: ${{ inputs.manifest-artifact }}
           path: ./manifest-stage
 
-      - name: Verify 1:1 paths, SHA-256, size, and merge channel manifest
+      - name: Verify paths, SHA-256, size, resolve immutable subpath, and merge channel manifest
+        id: prepare
         if: inputs.manifest-artifact != ''
         run: |
           mkdir -p ./verified-manifest
@@ -131,6 +132,7 @@ jobs:
             --manifest "./manifest-stage/$MANIFEST_FILE"
             --cdn-base-url "$CDN_BASE_URL"
             --output "./verified-manifest/${MANIFEST_NAME}.json"
+            --github-output "$GITHUB_OUTPUT"
           )
           if [ -n "$MERGE_CHANNEL" ]; then
             args+=(
@@ -148,19 +150,35 @@ jobs:
           AWS_EC2_METADATA_DISABLED: "true"
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          TOS_SUBPATH: ${{ steps.prepare.outputs.tos_subpath }}
         run: |
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
           aws configure set default.s3.addressing_style virtual
           cache_control="public, max-age=31536000, immutable"
-          if [ "$TARGET_TAG" = "dev-build" ] || [ "$MERGE_CHANNEL" = "dev" ]; then
-            cache_control="public, max-age=60, must-revalidate"
+          if [ -n "$TOS_SUBPATH" ]; then
+            dest="s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/${TOS_SUBPATH}/"
+          else
+            dest="s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/"
           fi
-          echo "Uploading assets to s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/ (Cache-Control: ${cache_control})"
-          aws s3 cp ./release-assets/ "s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/" \
+          echo "Uploading assets to ${dest} (Cache-Control: ${cache_control})"
+          aws s3 cp ./release-assets/ "$dest" \
             --recursive \
             --endpoint-url "$TOS_ENDPOINT" \
             --cache-control "$cache_control"
+
+      - name: Verify mirrored CDN assets before publishing manifest
+        if: inputs.manifest-artifact != ''
+        run: |
+          args=(
+            verify-cdn
+            --manifest "./verified-manifest/${MANIFEST_NAME}.json"
+            --tag "$TARGET_TAG"
+          )
+          if [ -n "$MERGE_CHANNEL" ]; then
+            args+=(--merge-channel "$MERGE_CHANNEL")
+          fi
+          python3 .icexiv-github/scripts/mirror_release.py "${args[@]}"
 
       - name: Configure SSH for icexiv.top manifest deployment
         if: inputs.manifest-artifact != ''
@@ -182,3 +200,26 @@ jobs:
           rsync -t --chmod=F644 "./verified-manifest/${MANIFEST_NAME}.json" "${DEPLOY_HOST}:${tmp_name}"
           # shellcheck disable=SC2029
           ssh "$DEPLOY_HOST" "publish-manifest ${tmp_name}"
+
+      - name: Clean up stale TOS objects under rolling tag prefix
+        if: steps.prepare.outputs.tos_subpath != ''
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.TOS_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.TOS_SECRET_KEY }}
+          AWS_DEFAULT_REGION: cn-beijing
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          TOS_SUBPATH: ${{ steps.prepare.outputs.tos_subpath }}
+        run: |
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$TOS_SUBPATH"
+          aws configure set default.s3.addressing_style virtual
+          python3 .icexiv-github/scripts/mirror_release.py cleanup-tos \
+            --bucket "$TOS_BUCKET" \
+            --endpoint "$TOS_ENDPOINT" \
+            --repo "$TARGET_REPO" \
+            --tag "$TARGET_TAG" \
+            --subpath "$TOS_SUBPATH" \
+            --warn-only

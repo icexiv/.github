@@ -4,14 +4,15 @@ IceXIV 组织级共享 GitHub Actions Reusable Workflows 与发布校验工具�
 
 > **远端仓库对应**：本仓推送至 `https://github.com/icexiv/.github`（默认分支 `main`）。
 
-## 1:1 对称发布路径契约
+## 发布路径契约
 
-IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采用与 GitHub Release **1:1 对称** 的不可变版本路径，不再使用 `shadow` 或内容寻址 CAS：
+IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一使用不可变 CDN 对象路径，不再使用 `shadow` 或内容寻址 CAS：
 
 | 层级 | URL 契约 | 缓存与用途 |
 | --- | --- | --- |
-| **GitHub Release（国际/回退）** | `https://github.com/icexiv/<repo>/releases/download/<tag>/<filename>` | 源头发布资产与国际直连回退 |
-| **国内 CDN（主源，火山引擎 TOS `icexiv` 桶）** | `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` | `Cache-Control: public, max-age=31536000, immutable` |
+| **GitHub Release（国际/回退）** | `https://github.com/icexiv/<repo>/releases/download/<tag>/<filename>` | 源头发布资产与国际直连回退（滚动 `dev-build` 保持固定文件名） |
+| **国内 CDN（正式版 / 模型，火山引擎 TOS `icexiv` 桶）** | `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` | `Cache-Control: public, max-age=31536000, immutable` |
+| **国内 CDN（滚动 `dev-build` / `dev` 通道）** | `https://cdn.icexiv.top/releases/<repo>/<tag>/<subpath>/<filename>` | `<subpath>` 取 `commit[:7]`（无 `commit` 时回退 `build-<build>`）；不可变路径统一 `Cache-Control: public, max-age=31536000, immutable`，发布新清单后自动清理旧目录 |
 | **动态清单（腾讯云 Caddy）** | `https://icexiv.top/downloads/<manifest_name>.json` | `Cache-Control: no-cache`，SSH 强制命令原子替换 |
 
 ## 组织级 GitHub Secrets
@@ -20,7 +21,7 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采�
 
 | Secret | 必填 | 用途 |
 | --- | :---: | --- |
-| `TOS_ACCESS_KEY` | 是 | 火山引擎 TOS Access Key（桶 `icexiv`，仅授权 `releases/*` 写入） |
+| `TOS_ACCESS_KEY` | 是 | 火山引擎 TOS Access Key（桶 `icexiv`，授权 `releases/*` 读写与清理） |
 | `TOS_SECRET_KEY` | 是 | 火山引擎 TOS Secret Key |
 | `DEPLOY_SSH_KEY` | 发布清单时必填 | 登录 `deploy@82.156.196.54` 的 Ed25519 私钥（受限 `publish-manifest`） |
 | `DEPLOY_KNOWN_HOSTS` | 发布清单时必填 | `82.156.196.54` SSH 主机公钥指纹 |
@@ -44,9 +45,10 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一采�
 ### 执行流程
 
 1. 通过 `gh release download "$TAG" --repo "icexiv/$REPO"` 拉取 GitHub Release 全部资产至 `./release-assets`；
-2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 `https://cdn.icexiv.top/releases/<repo>/<tag>/<filename>` 1:1 路径一致性；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；
-3. 配置 `aws configure set default.s3.addressing_style virtual`（火山引擎 TOS S3 接口强制 Virtual-Hosted Style），并使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/`（附 `Cache-Control: public, max-age=31536000, immutable`）；
-4. 若传入 `manifest-artifact`，经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`。
+2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 URL 契约；对滚动通道（`tag == "dev-build"` 或 `merge-channel == "dev"`）提取不可变子目录 `<subpath>`（优先 `commit[:7]`，回退 `build-<build>`，均无则平铺），重写公开清单 `url` 为 `https://cdn.icexiv.top/releases/<repo>/<tag>/<subpath>/<filename>` 并保持 `fallback_url` 指向 GitHub Release 固定文件名；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；
+3. 配置 `aws configure set default.s3.addressing_style virtual`（火山引擎 TOS S3 接口强制 Virtual-Hosted Style），并使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/[<subpath>/]`（统一附 `Cache-Control: public, max-age=31536000, immutable`）；
+4. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py verify-cdn` 逐个拉取公开清单中的 CDN URL，校验 HTTP 200、字节数与 SHA-256 全部一致后，再经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`；
+5. 清单发布成功后，若本次使用了滚动通道 `<subpath>`，调用 `scripts/mirror_release.py cleanup-tos --warn-only` 自动清理 `releases/<repo>/<tag>/` 下不属于当前 `<subpath>/` 前缀的旧对象（含历史平铺旧包与更早 `<old_sha7>/` 目录；强前缀防护且失败仅告警不阻断已成功发布）。
 
 ## 业务仓调用示例
 

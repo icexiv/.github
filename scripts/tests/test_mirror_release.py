@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mirror_release  # noqa: E402
@@ -19,19 +21,18 @@ def _make_app_channel(
     repo: str,
     tag: str,
     version: str,
-    build: int,
+    build: int | None,
     filename: str,
     sha256: str,
     size: int,
     *,
+    commit: str | None = "a" * 40,
     cdn_url: str | None = None,
     fallback_url: str | None = None,
 ) -> dict:
-    return {
+    entry = {
         "version": version,
         "tag": tag,
-        "commit": "a" * 40,
-        "build": build,
         "published_at": "2026-12-25T12:00:00Z",
         "release_notes": f"Release {version}",
         "min_updater_version": "0.1.0",
@@ -47,10 +48,33 @@ def _make_app_channel(
             }
         },
     }
+    if commit is not None:
+        entry["commit"] = commit
+    if build is not None:
+        entry["build"] = build
+    return entry
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes, *, status: int = 200, content_length: str | None = None) -> None:
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = {}
+        if content_length is not None:
+            self.headers["Content-Length"] = content_length
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self) -> "_FakeHttpResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
 
 
 class MirrorReleaseTests(unittest.TestCase):
-    def test_app_dual_channel_merge_preserves_other_channel(self) -> None:
+    def test_app_dual_channel_merge_preserves_other_channel_and_rewrites_dev_subpath(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             assets_dir = tmp / "assets"
@@ -84,13 +108,18 @@ class MirrorReleaseTests(unittest.TestCase):
                 existing_manifest=None,
             )
             self.assertEqual(after_stable["channels"]["stable"]["version"], "0.1.0")
+            self.assertEqual(
+                after_stable["channels"]["stable"]["assets"]["linux-x86_64"]["url"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft-helper/v0.1.0/{stable_file}",
+            )
             self.assertIsNone(after_stable["channels"]["dev"])
 
-            # 2. Publish dev channel; stable must be preserved untouched.
+            # 2. Publish dev channel; stable must be preserved untouched and dev URL gets <sha7> subpath.
             dev_assets = tmp / "dev-assets"
             dev_assets.mkdir()
-            dev_file = "icexiv-craft-helper-dev-aaaaaaa-11-1-linux-x86_64.tar.gz"
+            dev_file = "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz"
             dev_sha, dev_size = _make_asset(dev_assets, dev_file, b"dev-payload-v2")
+            dev_commit = "8BB477E06deb5e2d00dd95b6f33a064832e6d89d"
             incoming_dev = {
                 "schema": 1,
                 "source": "cdn",
@@ -99,11 +128,12 @@ class MirrorReleaseTests(unittest.TestCase):
                     "dev": _make_app_channel(
                         "icexiv-craft-helper",
                         "dev-build",
-                        "dev-aaaaaaa-11-1",
+                        "dev-build",
                         11,
                         dev_file,
                         dev_sha,
                         dev_size,
+                        commit=dev_commit,
                     ),
                 },
             }
@@ -116,25 +146,29 @@ class MirrorReleaseTests(unittest.TestCase):
                 existing_manifest=after_stable,
             )
             self.assertEqual(merged["channels"]["stable"], after_stable["channels"]["stable"])
-            self.assertEqual(merged["channels"]["dev"]["version"], "dev-aaaaaaa-11-1")
+            self.assertEqual(merged["channels"]["dev"]["version"], "dev-build")
             self.assertEqual(
                 merged["channels"]["dev"]["assets"]["linux-x86_64"]["url"],
-                f"https://cdn.icexiv.top/releases/icexiv-craft-helper/dev-build/{dev_file}",
+                f"https://cdn.icexiv.top/releases/icexiv-craft-helper/dev-build/8bb477e/{dev_file}",
+            )
+            self.assertEqual(
+                merged["channels"]["dev"]["assets"]["linux-x86_64"]["fallback_url"],
+                f"https://github.com/icexiv/icexiv-craft-helper/releases/download/dev-build/{dev_file}",
             )
 
-            # 3. Updating stable again preserves dev untouched.
+            # 3. Updating stable again preserves dev untouched (including its <sha7> URL).
             stable2_assets = tmp / "stable2-assets"
             stable2_assets.mkdir()
-            stable2_file = "icexiv-craft-helper-v0.2.0-linux-x86_64.tar.gz"
-            s2_sha, s2_size = _make_asset(stable2_assets, stable2_file, b"stable-0.2.0")
+            stable2_file = "icexiv-craft-helper-v1.0.0-linux-x86_64.tar.gz"
+            s2_sha, s2_size = _make_asset(stable2_assets, stable2_file, b"stable-1.0.0")
             incoming_stable2 = {
                 "schema": 1,
                 "source": "cdn",
                 "channels": {
                     "stable": _make_app_channel(
                         "icexiv-craft-helper",
-                        "v0.2.0",
-                        "0.2.0",
+                        "v1.0.0",
+                        "1.0.0",
                         20,
                         stable2_file,
                         s2_sha,
@@ -146,13 +180,341 @@ class MirrorReleaseTests(unittest.TestCase):
             merged2 = mirror_release.verify_and_prepare_manifest(
                 incoming_stable2,
                 repo="icexiv-craft-helper",
-                tag="v0.2.0",
+                tag="v1.0.0",
                 assets_dir=stable2_assets,
                 merge_channel="stable",
                 existing_manifest=merged,
             )
-            self.assertEqual(merged2["channels"]["stable"]["version"], "0.2.0")
+            self.assertEqual(merged2["channels"]["stable"]["version"], "1.0.0")
+            self.assertEqual(
+                merged2["channels"]["stable"]["assets"]["linux-x86_64"]["url"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft-helper/v1.0.0/{stable2_file}",
+            )
             self.assertEqual(merged2["channels"]["dev"], merged["channels"]["dev"])
+
+    def test_dev_build_subpath_resolution_and_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            assets_dir = Path(tmp_str)
+            fname = "icexiv-craft-helper-dev-build-windows-x86_64.zip"
+            sha, size = _make_asset(assets_dir, fname, b"zip-payload")
+
+            # 1. Fallback to build-<build> when commit is absent.
+            no_commit = {
+                "schema": 1,
+                "source": "cdn",
+                "channels": {
+                    "stable": None,
+                    "dev": _make_app_channel(
+                        "icexiv-craft",
+                        "dev-build",
+                        "dev-build",
+                        42,
+                        fname,
+                        sha,
+                        size,
+                        commit=None,
+                    ),
+                },
+            }
+            self.assertEqual(
+                mirror_release.resolve_immutable_subpath(
+                    no_commit, tag="dev-build", merge_channel="dev"
+                ),
+                "build-42",
+            )
+            verified_build = mirror_release.verify_and_prepare_manifest(
+                no_commit,
+                repo="icexiv-craft",
+                tag="dev-build",
+                assets_dir=assets_dir,
+                merge_channel="dev",
+            )
+            self.assertEqual(
+                verified_build["channels"]["dev"]["assets"]["linux-x86_64"]["url"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft/dev-build/build-42/{fname}",
+            )
+            self.assertEqual(
+                verified_build["channels"]["dev"]["assets"]["linux-x86_64"]["fallback_url"],
+                f"https://github.com/icexiv/icexiv-craft/releases/download/dev-build/{fname}",
+            )
+
+            # 2. Fallback to flat path (no subpath) when neither commit nor build exists.
+            neither = {
+                "schema": 1,
+                "source": "cdn",
+                "channels": {
+                    "stable": None,
+                    "dev": _make_app_channel(
+                        "icexiv-craft",
+                        "dev-build",
+                        "dev-build",
+                        None,
+                        fname,
+                        sha,
+                        size,
+                        commit=None,
+                    ),
+                },
+            }
+            self.assertIsNone(
+                mirror_release.resolve_immutable_subpath(
+                    neither, tag="dev-build", merge_channel="dev"
+                )
+            )
+            verified_flat = mirror_release.verify_and_prepare_manifest(
+                neither,
+                repo="icexiv-craft",
+                tag="dev-build",
+                assets_dir=assets_dir,
+                merge_channel="dev",
+            )
+            self.assertEqual(
+                verified_flat["channels"]["dev"]["assets"]["linux-x86_64"]["url"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft/dev-build/{fname}",
+            )
+
+            # 3. Stable tag never receives an immutable subpath even with commit + build.
+            stable_manifest = {
+                "schema": 1,
+                "source": "cdn",
+                "channels": {
+                    "stable": _make_app_channel(
+                        "icexiv-craft",
+                        "v1.0.0",
+                        "1.0.0",
+                        50,
+                        fname,
+                        sha,
+                        size,
+                        commit="1234567" + "0" * 33,
+                    ),
+                    "dev": None,
+                },
+            }
+            self.assertIsNone(
+                mirror_release.resolve_immutable_subpath(
+                    stable_manifest, tag="v1.0.0", merge_channel="stable"
+                )
+            )
+
+    def test_select_stale_tos_keys_only_targets_old_objects_within_tag(self) -> None:
+        all_keys = [
+            # Legacy flat files in dev-build/ -> must be deleted
+            "releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-build-windows-x86_64.zip",
+            "releases/icexiv-craft/dev-build/icexiv-craft-helper.json",
+            # Earlier sha7 directory -> must be deleted
+            "releases/icexiv-craft/dev-build/68f3fc9/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/dev-build/68f3fc9/icexiv-craft-helper-dev-build-windows-x86_64.zip",
+            # Earlier build-* directory -> must be deleted
+            "releases/icexiv-craft/dev-build/build-28/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+            # Current active sha7 directory -> MUST BE KEPT
+            "releases/icexiv-craft/dev-build/8bb477e/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/dev-build/8bb477e/icexiv-craft-helper-dev-build-windows-x86_64.zip",
+            "releases/icexiv-craft/dev-build/8bb477e/icexiv-craft-helper.json",
+            # Sibling prefix starting with active sha7 without slash -> stale, delete
+            "releases/icexiv-craft/dev-build/8bb477e-old/foo.tar.gz",
+            # Other tags & repos -> MUST NEVER BE DELETED
+            "releases/icexiv-craft/v0.1.0/icexiv-craft-helper-v0.1.0-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/v1.0.0/icexiv-craft-helper-v1.0.0-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/dev-build-2/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/model-v1/craft-rl-v1.bin",
+            "releases/eorzea/dev-build/eorzea-dev-linux-x86_64.tar.gz",
+            "releases/icexiv-craft/dev-build/",
+        ]
+        stale = mirror_release.select_stale_tos_keys(
+            all_keys,
+            repo="icexiv-craft",
+            tag="dev-build",
+            current_subpath="8bb477e",
+        )
+        self.assertEqual(
+            stale,
+            [
+                "releases/icexiv-craft/dev-build/68f3fc9/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                "releases/icexiv-craft/dev-build/68f3fc9/icexiv-craft-helper-dev-build-windows-x86_64.zip",
+                "releases/icexiv-craft/dev-build/8bb477e-old/foo.tar.gz",
+                "releases/icexiv-craft/dev-build/build-28/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                "releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                "releases/icexiv-craft/dev-build/icexiv-craft-helper-dev-build-windows-x86_64.zip",
+                "releases/icexiv-craft/dev-build/icexiv-craft-helper.json",
+            ],
+        )
+
+    def test_select_stale_tos_keys_defensive_guards(self) -> None:
+        # Rejects invalid or empty subpath.
+        for bad_subpath in ("", " ", "..", "a/b", "*", "dev-build", "8bb477", "8bb477eg", "build-0"):
+            with self.assertRaises(ValueError):
+                mirror_release.select_stale_tos_keys(
+                    ["releases/icexiv-craft/dev-build/old.tar.gz"],
+                    repo="icexiv-craft",
+                    tag="dev-build",
+                    current_subpath=bad_subpath,
+                )
+
+        # Refuses cleanup when active subpath has zero uploaded objects present.
+        with self.assertRaisesRegex(ValueError, "no objects found under active prefix"):
+            mirror_release.select_stale_tos_keys(
+                [
+                    "releases/icexiv-craft/dev-build/old.tar.gz",
+                    "releases/icexiv-craft/dev-build/68f3fc9/old.tar.gz",
+                ],
+                repo="icexiv-craft",
+                tag="dev-build",
+                current_subpath="8bb477e",
+            )
+
+    def test_cleanup_stale_tos_objects_and_warn_only_cli(self) -> None:
+        deleted: list[str] = []
+
+        def fake_list(bucket: str, endpoint: str, prefix: str) -> list[str]:
+            self.assertEqual(bucket, "icexiv")
+            self.assertEqual(prefix, "releases/icexiv-craft/dev-build/")
+            return [
+                "releases/icexiv-craft/dev-build/8bb477e/a.tar.gz",
+                "releases/icexiv-craft/dev-build/old.tar.gz",
+                "releases/icexiv-craft/dev-build/68f3fc9/a.tar.gz",
+                "releases/icexiv-craft/v1.0.0/keep.tar.gz",
+            ]
+
+        def fake_delete(bucket: str, endpoint: str, key: str) -> None:
+            deleted.append(key)
+
+        summary = mirror_release.cleanup_stale_tos_objects(
+            bucket="icexiv",
+            endpoint="https://tos-s3-cn-beijing.volces.com",
+            repo="icexiv-craft",
+            tag="dev-build",
+            current_subpath="8bb477e",
+            list_keys_fn=fake_list,
+            delete_key_fn=fake_delete,
+        )
+        self.assertEqual(
+            deleted,
+            [
+                "releases/icexiv-craft/dev-build/68f3fc9/a.tar.gz",
+                "releases/icexiv-craft/dev-build/old.tar.gz",
+            ],
+        )
+        self.assertEqual(summary["deleted"], deleted)
+        self.assertEqual(summary["failed"], [])
+
+        # --warn-only never fails the release even if TOS list fails.
+        with mock.patch.object(
+            mirror_release,
+            "list_tos_keys",
+            side_effect=RuntimeError("AccessDenied"),
+        ):
+            with mock.patch("sys.stdout", new=io.StringIO()) as fake_out:
+                rc = mirror_release.main(
+                    [
+                        "cleanup-tos",
+                        "--bucket",
+                        "icexiv",
+                        "--endpoint",
+                        "https://tos-s3-cn-beijing.volces.com",
+                        "--repo",
+                        "icexiv-craft",
+                        "--tag",
+                        "dev-build",
+                        "--subpath",
+                        "8bb477e",
+                        "--warn-only",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("::warning::", fake_out.getvalue())
+            self.assertIn("AccessDenied", fake_out.getvalue())
+
+            with self.assertRaisesRegex(RuntimeError, "AccessDenied"):
+                mirror_release.main(
+                    [
+                        "cleanup-tos",
+                        "--bucket",
+                        "icexiv",
+                        "--endpoint",
+                        "https://tos-s3-cn-beijing.volces.com",
+                        "--repo",
+                        "icexiv-craft",
+                        "--tag",
+                        "dev-build",
+                        "--subpath",
+                        "8bb477e",
+                    ]
+                )
+
+    def test_verify_cdn_manifest_checks_status_size_and_sha256_with_retry(self) -> None:
+        payload = b"cdn-verified-dev-build-binary"
+        sha = hashlib.sha256(payload).hexdigest()
+        size = len(payload)
+        manifest = {
+            "schema": 1,
+            "source": "cdn",
+            "channels": {
+                "stable": None,
+                "dev": _make_app_channel(
+                    "icexiv-craft",
+                    "dev-build",
+                    "dev-build",
+                    30,
+                    "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                    sha,
+                    size,
+                    commit="8bb477e" + "0" * 33,
+                    cdn_url="https://cdn.icexiv.top/releases/icexiv-craft/dev-build/8bb477e/icexiv-craft-helper-dev-build-linux-x86_64.tar.gz",
+                ),
+            },
+        }
+
+        calls = {"n": 0}
+        sleeps: list[float] = []
+
+        def flaky_urlopen(req, timeout=60.0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("transient edge miss")
+            return _FakeHttpResponse(payload, status=200, content_length=str(size))
+
+        verified = mirror_release.verify_cdn_manifest(
+            manifest,
+            tag="dev-build",
+            merge_channel="dev",
+            attempts=3,
+            backoff_base=1.0,
+            urlopen_fn=flaky_urlopen,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(len(verified), 1)
+        self.assertEqual(verified[0][2], size)
+        self.assertEqual(verified[0][3], sha)
+
+        # Corrupt bytes served by CDN must fail verification.
+        with self.assertRaisesRegex(RuntimeError, "sha256 mismatch"):
+            mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="dev-build",
+                merge_channel="dev",
+                attempts=1,
+                urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                    b"X" * size, status=200, content_length=str(size)
+                ),
+                sleep_fn=lambda _: None,
+            )
+
+        # Wrong Content-Length must fail verification.
+        with self.assertRaisesRegex(RuntimeError, "Content-Length mismatch"):
+            mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="dev-build",
+                merge_channel="dev",
+                attempts=1,
+                urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                    payload, status=200, content_length=str(size + 5)
+                ),
+                sleep_fn=lambda _: None,
+            )
 
     def test_rejects_sha256_and_size_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -370,11 +732,13 @@ class MirrorReleaseTests(unittest.TestCase):
                     assets_dir=assets_dir,
                 )
 
-    def test_cli_end_to_end_writes_atomic_output(self) -> None:
+    def test_cli_end_to_end_writes_atomic_output_and_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
             assets_dir = tmp / "assets"
             assets_dir.mkdir()
+
+            # Stable release -> empty tos_subpath
             fname = "icexiv-craft-helper-v0.1.0-linux-x86_64.tar.gz"
             sha, size = _make_asset(assets_dir, fname, b"cli-test-bytes")
             incoming = tmp / "manifest.json"
@@ -394,6 +758,7 @@ class MirrorReleaseTests(unittest.TestCase):
                 encoding="utf-8",
             )
             out = tmp / "out" / "icexiv-craft-helper.json"
+            gh_out = tmp / "gh_output_stable.txt"
             rc = mirror_release.main(
                 [
                     "--repo",
@@ -408,6 +773,8 @@ class MirrorReleaseTests(unittest.TestCase):
                     str(out),
                     "--merge-channel",
                     "stable",
+                    "--github-output",
+                    str(gh_out),
                 ]
             )
             self.assertEqual(rc, 0)
@@ -416,8 +783,73 @@ class MirrorReleaseTests(unittest.TestCase):
             self.assertEqual(saved["source"], "cdn")
             self.assertEqual(saved["channels"]["stable"]["version"], "0.1.0")
             self.assertIsNone(saved["channels"]["dev"])
+            self.assertEqual(
+                gh_out.read_text(encoding="utf-8"),
+                "tos_subpath=\ntos_prefix=releases/icexiv-craft-helper/v0.1.0/\n",
+            )
 
-    def test_mirror_workflow_uses_short_cache_control_for_dev_build(self) -> None:
+            # Dev release -> 7-char lowercase sha subpath + rewritten CDN URL + fixed fallback_url
+            dev_fname = "icexiv-craft-helper-dev-build-linux-x86_64.tar.gz"
+            dev_sha, dev_size = _make_asset(assets_dir, dev_fname, b"cli-dev-bytes")
+            dev_incoming = tmp / "dev-manifest.json"
+            dev_incoming.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "source": "cdn",
+                        "channels": {
+                            "stable": None,
+                            "dev": _make_app_channel(
+                                "icexiv-craft",
+                                "dev-build",
+                                "dev-build",
+                                30,
+                                dev_fname,
+                                dev_sha,
+                                dev_size,
+                                commit="8bb477e06deb5e2d00dd95b6f33a064832e6d89d",
+                            ),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dev_out = tmp / "out" / "icexiv-craft-dev.json"
+            gh_out_dev = tmp / "gh_output_dev.txt"
+            rc_dev = mirror_release.main(
+                [
+                    "--repo",
+                    "icexiv-craft",
+                    "--tag",
+                    "dev-build",
+                    "--assets-dir",
+                    str(assets_dir),
+                    "--manifest",
+                    str(dev_incoming),
+                    "--output",
+                    str(dev_out),
+                    "--merge-channel",
+                    "dev",
+                    "--github-output",
+                    str(gh_out_dev),
+                ]
+            )
+            self.assertEqual(rc_dev, 0)
+            saved_dev = json.loads(dev_out.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_dev["channels"]["dev"]["assets"]["linux-x86_64"]["url"],
+                f"https://cdn.icexiv.top/releases/icexiv-craft/dev-build/8bb477e/{dev_fname}",
+            )
+            self.assertEqual(
+                saved_dev["channels"]["dev"]["assets"]["linux-x86_64"]["fallback_url"],
+                f"https://github.com/icexiv/icexiv-craft/releases/download/dev-build/{dev_fname}",
+            )
+            self.assertEqual(
+                gh_out_dev.read_text(encoding="utf-8"),
+                "tos_subpath=8bb477e\ntos_prefix=releases/icexiv-craft/dev-build/8bb477e/\n",
+            )
+
+    def test_mirror_workflow_immutable_subpath_order_and_cleanup(self) -> None:
         workflow_path = (
             Path(__file__).resolve().parents[2]
             / ".github"
@@ -425,13 +857,35 @@ class MirrorReleaseTests(unittest.TestCase):
             / "mirror-release.yml"
         )
         workflow = workflow_path.read_text(encoding="utf-8")
+
+        # Uniform immutable Cache-Control (no legacy max-age=60 workaround).
         self.assertIn('cache_control="public, max-age=31536000, immutable"', workflow)
+        self.assertNotIn("max-age=60", workflow)
+        self.assertIn('--cache-control "$cache_control"', workflow)
         self.assertIn(
-            'if [ "$TARGET_TAG" = "dev-build" ] || [ "$MERGE_CHANNEL" = "dev" ]; then',
+            'dest="s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/${TOS_SUBPATH}/"',
             workflow,
         )
-        self.assertIn('cache_control="public, max-age=60, must-revalidate"', workflow)
-        self.assertIn('--cache-control "$cache_control"', workflow)
+        self.assertIn(
+            'dest="s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/"',
+            workflow,
+        )
+
+        # Strict execution order: prepare -> TOS upload -> CDN verify -> publish manifest -> cleanup stale TOS.
+        prepare_idx = workflow.index("id: prepare")
+        upload_idx = workflow.index("Mirror release assets to Volcengine TOS")
+        verify_cdn_idx = workflow.index("Verify mirrored CDN assets before publishing manifest")
+        publish_idx = workflow.index("Atomically publish manifest to icexiv.top/downloads")
+        cleanup_idx = workflow.index("Clean up stale TOS objects under rolling tag prefix")
+        self.assertLess(prepare_idx, upload_idx)
+        self.assertLess(upload_idx, verify_cdn_idx)
+        self.assertLess(verify_cdn_idx, publish_idx)
+        self.assertLess(publish_idx, cleanup_idx)
+
+        # Cleanup runs only when tos_subpath is non-empty and in warn-only mode.
+        self.assertIn("if: steps.prepare.outputs.tos_subpath != ''", workflow)
+        self.assertIn("cleanup-tos", workflow)
+        self.assertIn("--warn-only", workflow)
 
 
 if __name__ == "__main__":
