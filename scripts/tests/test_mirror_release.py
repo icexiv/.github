@@ -1332,6 +1332,42 @@ class MirrorReleaseTests(unittest.TestCase):
         self.assertIn("cleanup-tos", workflow)
         self.assertIn("--warn-only", workflow)
 
+    def test_mirror_workflow_supports_configurable_runner_and_macos_self_hosted_hygiene(self) -> None:
+        workflow_path = (
+            Path(__file__).resolve().parents[2]
+            / ".github"
+            / "workflows"
+            / "mirror-release.yml"
+        )
+        workflow = workflow_path.read_text(encoding="utf-8")
+
+        # Optional runs-on input defaults to ["ubuntu-latest"] for 100% backward compatibility.
+        self.assertIn('default: \'["ubuntu-latest"]\'', workflow)
+        self.assertIn("runs-on: ${{ fromJSON(inputs.runs-on) }}", workflow)
+
+        # Skip actions/setup-python on self-hosted runners (which already have python3 on PATH).
+        self.assertIn("if: ${{ !contains(inputs.runs-on, 'self-hosted') }}", workflow)
+        self.assertIn("if: ${{ contains(inputs.runs-on, 'self-hosted') }}", workflow)
+
+        # Clean stale working dirs before download on persistent self-hosted runners.
+        self.assertIn("rm -rf ./release-assets ./manifest-stage ./verified-manifest", workflow)
+
+        # Fast S3 multipart concurrency tuning with isolated per-run AWS_CONFIG_FILE.
+        self.assertIn("AWS_CONFIG_FILE=", workflow)
+        self.assertIn("aws configure set default.s3.addressing_style virtual", workflow)
+        self.assertIn("aws configure set default.s3.max_concurrent_requests 16", workflow)
+        self.assertIn("aws configure set default.s3.multipart_chunksize 4MB", workflow)
+        self.assertIn("aws configure set default.s3.multipart_threshold 4MB", workflow)
+
+        # Per-run isolated SSH dir/key cleaned up in if: always(); never mutate ~/.ssh persistently.
+        self.assertNotIn("~/.ssh", workflow)
+        self.assertIn('mktemp -d "${RUNNER_TEMP:-/tmp}/mirror-ssh.XXXXXX"', workflow)
+        self.assertIn("IdentitiesOnly=yes", workflow)
+        self.assertIn('rsync -t --chmod=F644 -e "$MIRROR_SSH_WRAPPER"', workflow)
+        self.assertIn("if: always()", workflow)
+        self.assertIn('rm -rf "$MIRROR_SSH_DIR"', workflow)
+        self.assertIn('rm -rf "$MIRROR_AWS_DIR"', workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,11 @@ on:
         type: string
         required: false
         default: "deploy@82.156.196.54"
+      runs-on:
+        description: "JSON runner label array or string (defaults to '[\"ubuntu-latest\"]')"
+        type: string
+        required: false
+        default: '["ubuntu-latest"]'
     secrets:
       TOS_ACCESS_KEY:
         required: true
@@ -73,7 +78,7 @@ permissions:
 jobs:
   mirror:
     name: Mirror ${{ inputs.repo || github.event.repository.name }}@${{ inputs.tag }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 25
     concurrency:
       group: mirror-release-${{ inputs.repo || github.event.repository.name }}
@@ -99,10 +104,25 @@ jobs:
           ref: main
           path: .icexiv-github
 
+      - name: Clean stale working directories and initialize isolated AWS config
+        run: |
+          rm -rf ./release-assets ./manifest-stage ./verified-manifest
+          aws_cfg_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/mirror-aws.XXXXXX")"
+          chmod 700 "$aws_cfg_dir"
+          {
+            echo "MIRROR_AWS_DIR=$aws_cfg_dir"
+            echo "AWS_CONFIG_FILE=${aws_cfg_dir}/config"
+          } >> "$GITHUB_ENV"
+
       - name: Set up Python
+        if: ${{ !contains(inputs.runs-on, 'self-hosted') }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Verify Python 3 on self-hosted runner
+        if: ${{ contains(inputs.runs-on, 'self-hosted') }}
+        run: python3 --version
 
       - name: Download GitHub Release assets
         run: |
@@ -155,6 +175,9 @@ jobs:
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
           aws configure set default.s3.addressing_style virtual
+          aws configure set default.s3.max_concurrent_requests 16
+          aws configure set default.s3.multipart_chunksize 4MB
+          aws configure set default.s3.multipart_threshold 4MB
           cache_control="public, max-age=31536000, immutable"
           if [ -n "$TOS_SUBPATH" ]; then
             dest="s3://${TOS_BUCKET}/releases/${TARGET_REPO}/${TARGET_TAG}/${TOS_SUBPATH}/"
@@ -180,7 +203,7 @@ jobs:
           fi
           python3 .icexiv-github/scripts/mirror_release.py "${args[@]}"
 
-      - name: Configure SSH for icexiv.top manifest deployment
+      - name: Configure isolated per-run SSH for icexiv.top manifest deployment
         if: inputs.manifest-artifact != ''
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -188,18 +211,32 @@ jobs:
         run: |
           test -n "$DEPLOY_SSH_KEY"
           test -n "$DEPLOY_KNOWN_HOSTS"
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/mirror-ssh.XXXXXX")"
+          chmod 700 "$ssh_dir"
+          key_file="${ssh_dir}/id_ed25519"
+          known_hosts_file="${ssh_dir}/known_hosts"
+          wrapper_file="${ssh_dir}/ssh-wrapper.sh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$known_hosts_file"
+          chmod 600 "$known_hosts_file"
+          cat > "$wrapper_file" <<EOF
+          #!/bin/sh
+          exec ssh -i "${key_file}" -o "UserKnownHostsFile=${known_hosts_file}" -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes "\$@"
+          EOF
+          chmod 700 "$wrapper_file"
+          {
+            echo "MIRROR_SSH_DIR=$ssh_dir"
+            echo "MIRROR_SSH_WRAPPER=$wrapper_file"
+          } >> "$GITHUB_ENV"
 
       - name: Atomically publish manifest to icexiv.top/downloads
         if: inputs.manifest-artifact != ''
         run: |
           tmp_name="${MANIFEST_NAME}.json.${GITHUB_RUN_ID}.tmp"
-          rsync -t --chmod=F644 "./verified-manifest/${MANIFEST_NAME}.json" "${DEPLOY_HOST}:${tmp_name}"
+          rsync -t --chmod=F644 -e "$MIRROR_SSH_WRAPPER" "./verified-manifest/${MANIFEST_NAME}.json" "${DEPLOY_HOST}:${tmp_name}"
           # shellcheck disable=SC2029
-          ssh "$DEPLOY_HOST" "publish-manifest ${tmp_name}"
+          "$MIRROR_SSH_WRAPPER" "$DEPLOY_HOST" "publish-manifest ${tmp_name}"
 
       - name: Clean up stale TOS objects under rolling tag prefix
         if: steps.prepare.outputs.tos_subpath != ''
@@ -223,3 +260,13 @@ jobs:
             --tag "$TARGET_TAG" \
             --subpath "$TOS_SUBPATH" \
             --warn-only
+
+      - name: Clean up per-run temporary SSH and AWS credentials/config
+        if: always()
+        run: |
+          if [ -n "${MIRROR_SSH_DIR:-}" ] && [ -d "$MIRROR_SSH_DIR" ]; then
+            rm -rf "$MIRROR_SSH_DIR"
+          fi
+          if [ -n "${MIRROR_AWS_DIR:-}" ] && [ -d "$MIRROR_AWS_DIR" ]; then
+            rm -rf "$MIRROR_AWS_DIR"
+          fi

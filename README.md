@@ -41,6 +41,7 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一使�
 | `tos-bucket` | `icexiv` | 火山引擎 TOS 桶名 |
 | `tos-endpoint` | `https://tos-s3-cn-beijing.volces.com` | 火山引擎 TOS S3 兼容 Endpoint |
 | `cdn-base-url` | `https://cdn.icexiv.top` | 公网 CDN 基址 |
+| `runs-on` | `'["ubuntu-latest"]'` | 可选；JSON 数组或字符串形式的 Runner 标签（如传入自托管 Mac mini 标签数组可国内直传 TOS） |
 
 ### 执行流程
 
