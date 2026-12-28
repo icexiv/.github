@@ -25,6 +25,7 @@ COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,}$")
 BUILD_INT_STR_RE = re.compile(r"^[1-9][0-9]*$")
 IMMUTABLE_SUBPATH_RE = re.compile(r"^(?:[0-9a-f]{7}|build-[1-9][0-9]*)$")
 APP_CHANNELS = ("stable", "dev")
+HISTORICAL_VERIFY_MODES = ("full", "head")
 ROLLING_TAGS = ("dev-build",)
 ROLLING_CHANNELS = ("dev",)
 
@@ -116,6 +117,45 @@ def expected_cdn_url(
 
 def expected_github_url(org: str, repo: str, tag: str, filename: str) -> str:
     return f"https://github.com/{org}/{repo}/releases/download/{tag}/{filename}"
+
+
+def _parse_model_entry_tag(url: str, base_prefix: str, filename: str, label: str) -> str:
+    """Extract and validate `<entry_tag>` from a strict `<base_prefix><entry_tag>/<filename>` URL."""
+    prefix = base_prefix.rstrip("/") + "/"
+    if not isinstance(url, str) or not url.startswith(prefix):
+        raise ValueError(f"{label}: {url!r} does not match expected prefix {prefix!r}")
+    rel = url[len(prefix) :]
+    parts = rel.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"{label}: expected '<tag>/<filename>' under {prefix!r}, got {url!r}")
+    entry_tag, entry_file = parts
+    try:
+        validate_safe_token("tag", entry_tag)
+    except ValueError as exc:
+        raise ValueError(f"{label}: invalid tag in {url!r}: {exc}") from exc
+    if entry_file != filename:
+        raise ValueError(f"{label}: filename mismatch in {url!r} (expected {filename!r})")
+    return entry_tag
+
+
+def _extract_model_url_tag(
+    url: str,
+    filename: str,
+    *,
+    cn_base: str | None = None,
+) -> str | None:
+    if isinstance(cn_base, str) and cn_base.strip():
+        prefix = cn_base.rstrip("/") + "/"
+        if url.startswith(prefix):
+            rel = url[len(prefix) :]
+            parts = rel.split("/")
+            if len(parts) == 2 and parts[1] == filename:
+                return parts[0]
+    parsed = urlsplit(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parts[-1] == filename:
+        return parts[-2]
+    return None
 
 
 def verify_asset_file(
@@ -363,7 +403,14 @@ def verify_model_catalog_manifest(
     if not isinstance(models, list) or not models:
         raise ValueError("model manifest: models must be a non-empty list")
 
+    want_cn_prefix = f"{want_cn_base}/"
+    want_gh_prefix = f"{want_gh_base}/"
     by_id: dict[str, dict[str, Any]] = {}
+    current_filenames: set[str] = set()
+    historical_filenames: set[str] = set()
+    seen_tag_files: set[tuple[str, str]] = set()
+    current_tag_count = 0
+
     for entry in models:
         if not isinstance(entry, dict):
             raise ValueError("model manifest: each model entry must be an object")
@@ -377,21 +424,72 @@ def verify_model_catalog_manifest(
         filename = entry.get("filename")
         sha256 = entry.get("sha256")
         size_bytes = entry.get("size_bytes")
-        verify_asset_file(assets_dir, filename, sha256, size_bytes)
+        validate_safe_token("filename", filename)
+        if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+            raise ValueError(f"model {mid!r} ({filename}): invalid sha256 digest {sha256!r}")
+        if not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes <= 0:
+            raise ValueError(
+                f"model {mid!r} ({filename}): invalid positive integer size {size_bytes!r}"
+            )
 
         urls = entry.get("urls")
         if not isinstance(urls, dict):
             raise ValueError(f"model {mid!r}: missing urls object")
 
-        want_cdn = expected_cdn_url(cdn_base_url, repo, tag, filename)
-        want_gh = expected_github_url(github_org, repo, tag, filename)
-        if urls.get("cn_cdn") != want_cdn:
+        cn_url = urls.get("cn_cdn")
+        gh_url = urls.get("github_release")
+        cn_tag = _parse_model_entry_tag(
+            cn_url,
+            want_cn_prefix,
+            filename,
+            f"model {mid!r}: urls.cn_cdn (1:1 CDN URL)",
+        )
+        gh_tag = _parse_model_entry_tag(
+            gh_url,
+            want_gh_prefix,
+            filename,
+            f"model {mid!r}: urls.github_release (1:1 GitHub URL)",
+        )
+        if cn_tag != gh_tag:
             raise ValueError(
-                f"model {mid!r}: urls.cn_cdn {urls.get('cn_cdn')!r} != 1:1 CDN URL {want_cdn!r}"
+                f"model {mid!r}: urls.github_release tag {gh_tag!r} != "
+                f"urls.cn_cdn tag {cn_tag!r} (1:1 GitHub URL)"
             )
-        if urls.get("github_release") != want_gh:
+
+        entry_tag = cn_tag
+        want_cdn = expected_cdn_url(cdn_base_url, repo, entry_tag, filename)
+        want_gh = expected_github_url(github_org, repo, entry_tag, filename)
+        if cn_url != want_cdn:
             raise ValueError(
-                f"model {mid!r}: urls.github_release {urls.get('github_release')!r} != 1:1 GitHub URL {want_gh!r}"
+                f"model {mid!r}: urls.cn_cdn {cn_url!r} != 1:1 CDN URL {want_cdn!r}"
+            )
+        if gh_url != want_gh:
+            raise ValueError(
+                f"model {mid!r}: urls.github_release {gh_url!r} != 1:1 GitHub URL {want_gh!r}"
+            )
+
+        tag_file = (entry_tag, filename)
+        if tag_file in seen_tag_files:
+            raise ValueError(f"model manifest: duplicate (tag, filename) pair {tag_file!r}")
+        seen_tag_files.add(tag_file)
+
+        if entry_tag == tag:
+            current_tag_count += 1
+            verify_asset_file(assets_dir, filename, sha256, size_bytes)
+            current_filenames.add(filename)
+        else:
+            historical_filenames.add(filename)
+
+    if current_tag_count < 1:
+        raise ValueError(
+            f"model manifest: no model entry matches release tag {tag!r} (1:1 CDN URL)"
+        )
+
+    for hist_filename in sorted(historical_filenames - current_filenames):
+        stray_path = assets_dir / hist_filename
+        if stray_path.exists() or stray_path.is_symlink():
+            raise ValueError(
+                f"model manifest: unexpected historical model asset present in assets_dir: {stray_path}"
             )
 
     default_id = manifest.get("default_model_id")
@@ -442,14 +540,14 @@ def verify_and_prepare_manifest(
     raise ValueError("unrecognized manifest shape: expected 'channels' (app) or 'models' (catalog)")
 
 
-def collect_manifest_cdn_assets(
+def collect_manifest_cdn_assets_classified(
     manifest: dict[str, Any],
     *,
     tag: str | None = None,
     merge_channel: str | None = None,
-) -> list[tuple[str, str, int, str]]:
-    """Collect (label, url, expected_size, expected_sha256) tuples to verify on CDN."""
-    targets: list[tuple[str, str, int, str]] = []
+) -> list[tuple[str, str, int, str, bool]]:
+    """Collect (label, url, expected_size, expected_sha256, is_historical) tuples to verify on CDN."""
+    targets: list[tuple[str, str, int, str, bool]] = []
     if "channels" in manifest:
         _validate_app_shell(manifest, "verified manifest")
         if merge_channel is not None:
@@ -485,11 +583,13 @@ def collect_manifest_cdn_assets(
                     raise ValueError(f"{ch_name}/{platform}: invalid size {size!r}")
                 if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256.lower()):
                     raise ValueError(f"{ch_name}/{platform}: invalid sha256 {sha256!r}")
-                targets.append((f"{ch_name}/{platform} ({filename})", url, size, sha256.lower()))
+                targets.append((f"{ch_name}/{platform} ({filename})", url, size, sha256.lower(), False))
     elif "models" in manifest:
         models = manifest.get("models")
         if not isinstance(models, list) or not models:
             raise ValueError("verified model manifest has empty models list")
+        mirrors = manifest.get("base_mirrors")
+        cn_base = mirrors.get("cn_cdn") if isinstance(mirrors, dict) else None
         for entry in models:
             if not isinstance(entry, dict):
                 raise ValueError("model entry must be object")
@@ -508,13 +608,34 @@ def collect_manifest_cdn_assets(
                 raise ValueError(f"model {mid!r}: invalid size_bytes {size!r}")
             if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256.lower()):
                 raise ValueError(f"model {mid!r}: invalid sha256 {sha256!r}")
-            targets.append((f"model/{mid} ({filename})", url, size, sha256.lower()))
+            is_historical = False
+            if tag is not None:
+                entry_tag = _extract_model_url_tag(url, filename, cn_base=cn_base)
+                is_historical = entry_tag is not None and entry_tag != tag
+            targets.append((f"model/{mid} ({filename})", url, size, sha256.lower(), is_historical))
     else:
         raise ValueError("unrecognized manifest shape: expected 'channels' or 'models'")
 
     if not targets:
         raise ValueError("no CDN assets found in manifest to verify")
     return targets
+
+
+def collect_manifest_cdn_assets(
+    manifest: dict[str, Any],
+    *,
+    tag: str | None = None,
+    merge_channel: str | None = None,
+) -> list[tuple[str, str, int, str]]:
+    """Collect (label, url, expected_size, expected_sha256) tuples to verify on CDN."""
+    return [
+        (label, url, size, sha256)
+        for label, url, size, sha256, _ in collect_manifest_cdn_assets_classified(
+            manifest,
+            tag=tag,
+            merge_channel=merge_channel,
+        )
+    ]
 
 
 def verify_remote_asset(
@@ -603,11 +724,75 @@ def verify_remote_asset(
     ) from last_error
 
 
+def verify_remote_asset_head(
+    url: str,
+    expected_size: int,
+    *,
+    timeout: float = 60.0,
+    attempts: int = 4,
+    backoff_base: float = 3.0,
+    urlopen_fn: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> int:
+    """Issue an HTTPS HEAD request for a CDN asset and verify HTTP 200 and exact Content-Length."""
+    open_url = urlopen_fn or urllib.request.urlopen
+    sleep = sleep_fn or time.sleep
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise ValueError(f"CDN URL must be a clean https:// URL, got {url!r}")
+    if attempts <= 0:
+        raise ValueError(f"attempts must be positive, got {attempts!r}")
+
+    last_error: Exception | None = None
+
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "icexiv-mirror-release/1"},
+            method="HEAD",
+        )
+        try:
+            with open_url(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                if status is not None and status != 200:
+                    raise RuntimeError(f"unexpected HTTP status {status}")
+
+                headers = getattr(resp, "headers", None)
+                content_length = headers.get("Content-Length") if headers is not None else None
+                if content_length is None:
+                    raise ValueError("missing Content-Length header in HEAD response")
+                try:
+                    declared = int(str(content_length).strip())
+                except ValueError:
+                    declared = -1
+                if declared != expected_size:
+                    raise ValueError(
+                        f"Content-Length mismatch (expected={expected_size}, header={content_length!r})"
+                    )
+                return declared
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt < attempts:
+                delay = backoff_base * (2 ** (attempt - 1))
+                print(
+                    f"retrying CDN HEAD verification ({attempt}/{attempts}) for {url}: {exc} (waiting {delay:.1f}s)",
+                    file=sys.stderr,
+                )
+                sleep(delay)
+
+    raise RuntimeError(
+        f"CDN HEAD verification failed for {url} after {attempts} attempt(s): {last_error}"
+    ) from last_error
+
+
 def verify_cdn_manifest(
     manifest: dict[str, Any],
     *,
     tag: str | None = None,
     merge_channel: str | None = None,
+    historical_verify: str = "full",
     timeout: float = 60.0,
     attempts: int = 4,
     backoff_base: float = 3.0,
@@ -615,21 +800,45 @@ def verify_cdn_manifest(
     sleep_fn: Callable[[float], None] | None = None,
 ) -> list[tuple[str, str, int, str]]:
     """Verify every published CDN URL in a verified manifest returns HTTP 200 with exact size and SHA-256."""
-    targets = collect_manifest_cdn_assets(manifest, tag=tag, merge_channel=merge_channel)
-    verified: list[tuple[str, str, int, str]] = []
-    for label, url, expected_size, expected_sha in targets:
-        actual_size, actual_sha = verify_remote_asset(
-            url,
-            expected_size,
-            expected_sha,
-            timeout=timeout,
-            attempts=attempts,
-            backoff_base=backoff_base,
-            urlopen_fn=urlopen_fn,
-            sleep_fn=sleep_fn,
+    if historical_verify not in HISTORICAL_VERIFY_MODES:
+        raise ValueError(
+            f"historical_verify must be one of {HISTORICAL_VERIFY_MODES}, got {historical_verify!r}"
         )
-        print(f"CDN OK: {label} -> {url} ({actual_size} bytes, sha256={actual_sha[:12]}...)")
-        verified.append((label, url, actual_size, actual_sha))
+    targets = collect_manifest_cdn_assets_classified(
+        manifest,
+        tag=tag,
+        merge_channel=merge_channel,
+    )
+    verified: list[tuple[str, str, int, str]] = []
+    for label, url, expected_size, expected_sha, is_historical in targets:
+        if is_historical and historical_verify == "head":
+            actual_size = verify_remote_asset_head(
+                url,
+                expected_size,
+                timeout=timeout,
+                attempts=attempts,
+                backoff_base=backoff_base,
+                urlopen_fn=urlopen_fn,
+                sleep_fn=sleep_fn,
+            )
+            print(f"CDN OK [historical/head]: {label} -> {url} ({actual_size} bytes)")
+            verified.append((label, url, actual_size, expected_sha))
+        else:
+            actual_size, actual_sha = verify_remote_asset(
+                url,
+                expected_size,
+                expected_sha,
+                timeout=timeout,
+                attempts=attempts,
+                backoff_base=backoff_base,
+                urlopen_fn=urlopen_fn,
+                sleep_fn=sleep_fn,
+            )
+            role_tag = "historical/full" if is_historical else "current"
+            print(
+                f"CDN OK [{role_tag}]: {label} -> {url} ({actual_size} bytes, sha256={actual_sha[:12]}...)"
+            )
+            verified.append((label, url, actual_size, actual_sha))
     return verified
 
 
@@ -915,6 +1124,12 @@ def main_verify_cdn(argv: list[str]) -> int:
     parser.add_argument("--manifest", type=Path, required=True, help="Verified manifest JSON")
     parser.add_argument("--tag", default=None, help="Release tag to select matching channel")
     parser.add_argument("--merge-channel", choices=APP_CHANNELS, default=None)
+    parser.add_argument(
+        "--historical-verify",
+        choices=HISTORICAL_VERIFY_MODES,
+        default="full",
+        help="Verification mode for historical model catalog entries (full=GET+SHA-256, head=HEAD+Content-Length)",
+    )
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--attempts", type=int, default=4)
     parser.add_argument("--backoff-base", type=float, default=3.0)
@@ -928,6 +1143,7 @@ def main_verify_cdn(argv: list[str]) -> int:
         manifest,
         tag=args.tag,
         merge_channel=args.merge_channel,
+        historical_verify=args.historical_verify,
         timeout=args.timeout,
         attempts=args.attempts,
         backoff_base=args.backoff_base,

@@ -45,9 +45,9 @@ IceXIV 全生态产物（桌面应用安装包、RL 模型权重等）统一使�
 ### 执行流程
 
 1. 通过 `gh release download "$TAG" --repo "icexiv/$REPO"` 拉取 GitHub Release 全部资产至 `./release-assets`；
-2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 URL 契约；对滚动通道（`tag == "dev-build"` 或 `merge-channel == "dev"`）提取不可变子目录 `<subpath>`（优先 `commit[:7]`，回退 `build-<build>`，均无则平铺），重写公开清单 `url` 为 `https://cdn.icexiv.top/releases/<repo>/<tag>/<subpath>/<filename>` 并保持 `fallback_url` 指向 GitHub Release 固定文件名；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；
+2. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py` 逐字节核对清单与实际资产的 `sha256`、`size` 及 URL 契约；对滚动通道（`tag == "dev-build"` 或 `merge-channel == "dev"`）提取不可变子目录 `<subpath>`（优先 `commit[:7]`，回退 `build-<build>`，均无则平铺），重写公开清单 `url` 为 `https://cdn.icexiv.top/releases/<repo>/<tag>/<subpath>/<filename>` 并保持 `fallback_url` 指向 GitHub Release 固定文件名；若传入 `merge-channel`，自动抓取线上现有清单并无损合并单通道；对多模型目录清单（`models` 列表），允许保留多个历史 tag 的模型条目：每条均核对对称 CDN / GitHub URL 与格式，仅对匹配本次 `$TAG` 的条目核对本地资产并随本次 Release 上传（且至少命中一条，同时拒绝 `assets_dir` 中混入未认领的历史模型文件），历史条目保持原有不可变路径不变；
 3. 配置 `aws configure set default.s3.addressing_style virtual`（火山引擎 TOS S3 接口强制 Virtual-Hosted Style），并使用标准 S3 兼容 `aws s3 cp --recursive` 上传至 `s3://<tos-bucket>/releases/<repo>/<tag>/[<subpath>/]`（统一附 `Cache-Control: public, max-age=31536000, immutable`）；
-4. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py verify-cdn` 逐个拉取公开清单中的 CDN URL，校验 HTTP 200、字节数与 SHA-256 全部一致后，再经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`；
+4. 若传入 `manifest-artifact`，调用 `scripts/mirror_release.py verify-cdn` 校验公开清单中的全部 CDN URL 后，再经 `rsync` + `ssh deploy@82.156.196.54 "publish-manifest <name>.json.<run_id>.tmp"` 原子发布至 `https://icexiv.top/downloads/<manifest_name>.json`；本次发布条目强制执行完整 `GET`、字节数与 SHA-256 校验，多模型清单中的历史条目默认同样执行完整校验（也可通过 `--historical-verify head` 切为 `HEAD` 校验 HTTP 200 与 `Content-Length`），任一条目校验失败都会在发布清单前中止；
 5. 清单发布成功后，若本次使用了滚动通道 `<subpath>`，调用 `scripts/mirror_release.py cleanup-tos --warn-only` 自动清理 `releases/<repo>/<tag>/` 下不属于当前 `<subpath>/` 前缀的旧对象（含历史平铺旧包与更早 `<old_sha7>/` 目录；强前缀防护且失败仅告警不阻断已成功发布）。
 
 ## 业务仓调用示例

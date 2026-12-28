@@ -732,6 +732,451 @@ class MirrorReleaseTests(unittest.TestCase):
                     assets_dir=assets_dir,
                 )
 
+    def test_rl_model_catalog_multi_tag_coexistence_verifies_only_current_tag_locally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            assets_dir = tmp / "release-assets"
+            assets_dir.mkdir()
+
+            hist_bytes = b"ICXV-historical-model-v1-bytes"
+            hist_sha = hashlib.sha256(hist_bytes).hexdigest()
+            hist_size = len(hist_bytes)
+
+            cur_bytes = b"ICXV-current-model-v1-1228-bytes-payload"
+            cur_sha, cur_size = _make_asset(assets_dir, "craft-rl-v1-1228.icxv", cur_bytes)
+
+            catalog = {
+                "schema_version": 1,
+                "generated_at": "2026-12-28T03:00:00Z",
+                "base_mirrors": {
+                    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+                },
+                "default_model_id": "craft-rl-v1-1228",
+                "models": [
+                    {
+                        "id": "craft-rl-v1",
+                        "version": "v1",
+                        "filename": "craft-rl-v1.icxv",
+                        "sha256": hist_sha,
+                        "size_bytes": hist_size,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                    {
+                        "id": "craft-rl-v1-1228",
+                        "version": "v1-1228",
+                        "filename": "craft-rl-v1-1228.icxv",
+                        "sha256": cur_sha,
+                        "size_bytes": cur_size,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                ],
+            }
+
+            verified = mirror_release.verify_and_prepare_manifest(
+                catalog,
+                repo="icexiv-craft",
+                tag="model-v1-1228",
+                assets_dir=assets_dir,
+            )
+            self.assertEqual(verified["default_model_id"], "craft-rl-v1-1228")
+            self.assertEqual(len(verified["models"]), 2)
+            self.assertEqual(
+                verified["models"][0]["urls"]["cn_cdn"],
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+            )
+            self.assertEqual(
+                verified["models"][0]["urls"]["github_release"],
+                "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+            )
+            self.assertEqual(
+                verified["models"][1]["urls"]["cn_cdn"],
+                "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+            )
+            self.assertEqual(
+                verified["models"][1]["urls"]["github_release"],
+                "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+            )
+
+    def test_rl_model_catalog_multi_tag_rejects_missing_current_tag_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            assets_dir = Path(tmp_str) / "release-assets"
+            assets_dir.mkdir()
+            hist_sha = hashlib.sha256(b"v1-only").hexdigest()
+
+            catalog = {
+                "schema_version": 1,
+                "generated_at": "2026-12-28T03:00:00Z",
+                "base_mirrors": {
+                    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+                },
+                "default_model_id": "craft-rl-v1",
+                "models": [
+                    {
+                        "id": "craft-rl-v1",
+                        "version": "v1",
+                        "filename": "craft-rl-v1.icxv",
+                        "sha256": hist_sha,
+                        "size_bytes": 7,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                        },
+                        "deprecated": False,
+                    }
+                ],
+            }
+
+            with self.assertRaisesRegex(ValueError, "1:1 CDN URL"):
+                mirror_release.verify_and_prepare_manifest(
+                    catalog,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+    def test_rl_model_catalog_multi_tag_rejects_asymmetric_historical_urls_and_bad_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            assets_dir = Path(tmp_str) / "release-assets"
+            assets_dir.mkdir()
+            cur_sha, cur_size = _make_asset(assets_dir, "craft-rl-v1-1228.icxv", b"current-payload")
+            hist_sha = hashlib.sha256(b"historical-payload").hexdigest()
+
+            base_catalog = {
+                "schema_version": 1,
+                "generated_at": "2026-12-28T03:00:00Z",
+                "base_mirrors": {
+                    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+                },
+                "default_model_id": "craft-rl-v1-1228",
+                "models": [
+                    {
+                        "id": "craft-rl-v1",
+                        "version": "v1",
+                        "filename": "craft-rl-v1.icxv",
+                        "sha256": hist_sha,
+                        "size_bytes": 18,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                    {
+                        "id": "craft-rl-v1-1228",
+                        "version": "v1-1228",
+                        "filename": "craft-rl-v1-1228.icxv",
+                        "sha256": cur_sha,
+                        "size_bytes": cur_size,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                ],
+            }
+
+            # 1. Asymmetric tags between cn_cdn (model-v1) and github_release (model-v2).
+            asym = json.loads(json.dumps(base_catalog))
+            asym["models"][0]["urls"]["github_release"] = (
+                "https://github.com/icexiv/icexiv-craft/releases/download/model-v2/craft-rl-v1.icxv"
+            )
+            with self.assertRaisesRegex(ValueError, "1:1 GitHub URL"):
+                mirror_release.verify_and_prepare_manifest(
+                    asym,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+            # 2. Legacy CAS path in historical entry.
+            cas_hist = json.loads(json.dumps(base_catalog))
+            cas_hist["models"][0]["urls"]["cn_cdn"] = (
+                f"https://cdn.icexiv.top/craft-rl/objects/sha256/{hist_sha[:2]}/{hist_sha[2:]}"
+            )
+            with self.assertRaisesRegex(ValueError, "1:1 CDN URL"):
+                mirror_release.verify_and_prepare_manifest(
+                    cas_hist,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+            # 3. Path traversal in historical entry tag.
+            traversal = json.loads(json.dumps(base_catalog))
+            traversal["models"][0]["urls"]["cn_cdn"] = (
+                "https://cdn.icexiv.top/releases/icexiv-craft/../model-v1/craft-rl-v1.icxv"
+            )
+            with self.assertRaisesRegex(ValueError, "1:1 CDN URL"):
+                mirror_release.verify_and_prepare_manifest(
+                    traversal,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+            # 4. Invalid sha256 digest in historical entry.
+            bad_sha = json.loads(json.dumps(base_catalog))
+            bad_sha["models"][0]["sha256"] = "not-a-valid-sha256"
+            with self.assertRaisesRegex(ValueError, "invalid sha256"):
+                mirror_release.verify_and_prepare_manifest(
+                    bad_sha,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+            # 5. Duplicate (tag, filename) pair across distinct model ids.
+            dup_pair = json.loads(json.dumps(base_catalog))
+            dup_entry = json.loads(json.dumps(base_catalog["models"][0]))
+            dup_entry["id"] = "craft-rl-v1-alias"
+            dup_pair["models"].append(dup_entry)
+            with self.assertRaisesRegex(ValueError, "duplicate \\(tag, filename\\)"):
+                mirror_release.verify_and_prepare_manifest(
+                    dup_pair,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+    def test_rl_model_catalog_multi_tag_rejects_stray_historical_asset_in_assets_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            assets_dir = Path(tmp_str) / "release-assets"
+            assets_dir.mkdir()
+            hist_sha, hist_size = _make_asset(assets_dir, "craft-rl-v1.icxv", b"stray-old-model")
+            cur_sha, cur_size = _make_asset(assets_dir, "craft-rl-v1-1228.icxv", b"new-model-bytes")
+
+            catalog = {
+                "schema_version": 1,
+                "generated_at": "2026-12-28T03:00:00Z",
+                "base_mirrors": {
+                    "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                    "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+                },
+                "default_model_id": "craft-rl-v1-1228",
+                "models": [
+                    {
+                        "id": "craft-rl-v1",
+                        "version": "v1",
+                        "filename": "craft-rl-v1.icxv",
+                        "sha256": hist_sha,
+                        "size_bytes": hist_size,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                    {
+                        "id": "craft-rl-v1-1228",
+                        "version": "v1-1228",
+                        "filename": "craft-rl-v1-1228.icxv",
+                        "sha256": cur_sha,
+                        "size_bytes": cur_size,
+                        "urls": {
+                            "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv",
+                            "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+                        },
+                        "deprecated": False,
+                    },
+                ],
+            }
+
+            with self.assertRaisesRegex(ValueError, "unexpected historical model asset"):
+                mirror_release.verify_and_prepare_manifest(
+                    catalog,
+                    repo="icexiv-craft",
+                    tag="model-v1-1228",
+                    assets_dir=assets_dir,
+                )
+
+    def test_verify_cdn_manifest_multi_tag_full_and_head_modes(self) -> None:
+        hist_payload = b"ICXV-historical-model-v1-cdn"
+        hist_sha = hashlib.sha256(hist_payload).hexdigest()
+        hist_size = len(hist_payload)
+        hist_url = "https://cdn.icexiv.top/releases/icexiv-craft/model-v1/craft-rl-v1.icxv"
+
+        cur_payload = b"ICXV-current-model-v1-1228-cdn-payload"
+        cur_sha = hashlib.sha256(cur_payload).hexdigest()
+        cur_size = len(cur_payload)
+        cur_url = "https://cdn.icexiv.top/releases/icexiv-craft/model-v1-1228/craft-rl-v1-1228.icxv"
+
+        manifest = {
+            "schema_version": 1,
+            "base_mirrors": {
+                "cn_cdn": "https://cdn.icexiv.top/releases/icexiv-craft",
+                "github_release": "https://github.com/icexiv/icexiv-craft/releases/download",
+            },
+            "default_model_id": "craft-rl-v1-1228",
+            "models": [
+                {
+                    "id": "craft-rl-v1",
+                    "version": "v1",
+                    "filename": "craft-rl-v1.icxv",
+                    "sha256": hist_sha,
+                    "size_bytes": hist_size,
+                    "urls": {
+                        "cn_cdn": hist_url,
+                        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1/craft-rl-v1.icxv",
+                    },
+                    "deprecated": False,
+                },
+                {
+                    "id": "craft-rl-v1-1228",
+                    "version": "v1-1228",
+                    "filename": "craft-rl-v1-1228.icxv",
+                    "sha256": cur_sha,
+                    "size_bytes": cur_size,
+                    "urls": {
+                        "cn_cdn": cur_url,
+                        "github_release": "https://github.com/icexiv/icexiv-craft/releases/download/model-v1-1228/craft-rl-v1-1228.icxv",
+                    },
+                    "deprecated": False,
+                },
+            ],
+        }
+
+        # 1. Default full mode: both historical and current use GET + SHA-256.
+        seen_full: list[tuple[str, str]] = []
+
+        def fake_full_ok(req, timeout=60.0):
+            seen_full.append((req.get_method(), req.full_url))
+            if req.full_url == hist_url:
+                return _FakeHttpResponse(hist_payload, status=200, content_length=str(hist_size))
+            if req.full_url == cur_url:
+                return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+            raise AssertionError(f"unexpected URL {req.full_url}")
+
+        with mock.patch("sys.stdout", new=io.StringIO()) as fake_out:
+            verified_full = mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="model-v1-1228",
+                historical_verify="full",
+                attempts=1,
+                urlopen_fn=fake_full_ok,
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(seen_full, [("GET", hist_url), ("GET", cur_url)])
+        self.assertEqual(len(verified_full), 2)
+        self.assertIn("[historical/full]", fake_out.getvalue())
+        self.assertIn("[current]", fake_out.getvalue())
+
+        # Corrupt bytes on historical model must fail in full mode.
+        def fake_full_corrupt_hist(req, timeout=60.0):
+            if req.full_url == hist_url:
+                return _FakeHttpResponse(b"Z" * hist_size, status=200, content_length=str(hist_size))
+            return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+
+        with self.assertRaisesRegex(RuntimeError, "sha256 mismatch"):
+            mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="model-v1-1228",
+                historical_verify="full",
+                attempts=1,
+                urlopen_fn=fake_full_corrupt_hist,
+                sleep_fn=lambda _: None,
+            )
+
+        # 2. Head mode: historical uses HEAD + Content-Length, current still uses GET + SHA-256.
+        seen_head: list[tuple[str, str]] = []
+
+        def fake_head_ok(req, timeout=60.0):
+            seen_head.append((req.get_method(), req.full_url))
+            if req.full_url == hist_url:
+                return _FakeHttpResponse(b"", status=200, content_length=str(hist_size))
+            if req.full_url == cur_url:
+                return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+            raise AssertionError(f"unexpected URL {req.full_url}")
+
+        with mock.patch("sys.stdout", new=io.StringIO()) as fake_out_head:
+            verified_head = mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="model-v1-1228",
+                historical_verify="head",
+                attempts=1,
+                urlopen_fn=fake_head_ok,
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(seen_head, [("HEAD", hist_url), ("GET", cur_url)])
+        self.assertEqual(len(verified_head), 2)
+        self.assertIn("[historical/head]", fake_out_head.getvalue())
+        self.assertIn("[current]", fake_out_head.getvalue())
+
+        # Historical 404 must fail in head mode.
+        def fake_head_404(req, timeout=60.0):
+            if req.full_url == hist_url:
+                return _FakeHttpResponse(b"", status=404, content_length=str(hist_size))
+            return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+
+        with self.assertRaisesRegex(RuntimeError, "unexpected HTTP status 404"):
+            mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="model-v1-1228",
+                historical_verify="head",
+                attempts=1,
+                urlopen_fn=fake_head_404,
+                sleep_fn=lambda _: None,
+            )
+
+        # Historical Content-Length mismatch must fail in head mode.
+        def fake_head_wrong_len(req, timeout=60.0):
+            if req.full_url == hist_url:
+                return _FakeHttpResponse(b"", status=200, content_length=str(hist_size + 10))
+            return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+
+        with self.assertRaisesRegex(RuntimeError, "Content-Length mismatch"):
+            mirror_release.verify_cdn_manifest(
+                manifest,
+                tag="model-v1-1228",
+                historical_verify="head",
+                attempts=1,
+                urlopen_fn=fake_head_wrong_len,
+                sleep_fn=lambda _: None,
+            )
+
+        # CLI verify-cdn --historical-verify head wires through to verify_cdn_manifest.
+        with tempfile.TemporaryDirectory() as tmp_str:
+            manifest_path = Path(tmp_str) / "icexiv-craft-rl.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            seen_cli: list[tuple[str, str]] = []
+
+            def fake_cli_urlopen(req, timeout=60.0):
+                seen_cli.append((req.get_method(), req.full_url))
+                if req.full_url == hist_url:
+                    return _FakeHttpResponse(b"", status=200, content_length=str(hist_size))
+                return _FakeHttpResponse(cur_payload, status=200, content_length=str(cur_size))
+
+            with mock.patch("urllib.request.urlopen", side_effect=fake_cli_urlopen):
+                with mock.patch("sys.stdout", new=io.StringIO()) as fake_cli_out:
+                    rc = mirror_release.main(
+                        [
+                            "verify-cdn",
+                            "--manifest",
+                            str(manifest_path),
+                            "--tag",
+                            "model-v1-1228",
+                            "--historical-verify",
+                            "head",
+                            "--attempts",
+                            "1",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_cli, [("HEAD", hist_url), ("GET", cur_url)])
+            self.assertIn("[historical/head]", fake_cli_out.getvalue())
+            self.assertIn("[current]", fake_cli_out.getvalue())
+
     def test_cli_end_to_end_writes_atomic_output_and_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
